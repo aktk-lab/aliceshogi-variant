@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Alice Shogi — 時空拡張（二盤・後手AI固定・オフライン v2）</title>
+<style>
+  :root { --cell: min(56px, 9.5vw); }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans JP", sans-serif; background:#fff7ed; }
+  header { display:flex; gap:.75rem; align-items:center; justify-content:space-between; padding:.75rem; }
+  .btn { padding:.4rem .7rem; border-radius:.6rem; border:1px solid #000; background:#000; color:#fff; cursor:pointer; }
+  .ghost { opacity:.55 }
+  .wrap { max-width: 780px; margin: 0 auto; padding:.5rem; }
+  .boards { display:grid; gap:12px; }
+  .board { display:grid; grid-template-columns: repeat(9, var(--cell)); grid-auto-rows: var(--cell);
+           border:4px solid #78350f; border-radius:14px; overflow:hidden; box-shadow:0 6px 20px rgba(0,0,0,.12); }
+  .sq { display:flex; align-items:center; justify-content:center; font-size:clamp(14px,2.6vw,22px); border:none; outline:0; }
+  .a { background:#fde68a }
+  .b { background:#b45309; color:#fff7ed }
+  .hl { box-shadow: inset 0 0 0 4px #facc15; }
+  .sqwrap { position:relative }
+  .collapsed { filter:grayscale(100%); opacity:.4 }
+  .panel { border:1px solid #ddd; background:#fffaf3; padding:.6rem; border-radius:.6rem; }
+  ol { margin:.3rem 0; padding-left:1.1rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; }
+  #error { display:none; background:#fee2e2; color:#991b1b; padding:.5rem .75rem; margin:.5rem; border-radius:.5rem; font-size:12px }
+  .overlay { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex; align-items:center; justify-content:center; }
+  .modal { background:#fff; border-radius:16px; padding:14px; width:min(480px, 92vw); box-shadow:0 10px 28px rgba(0,0,0,.3) }
+  .grid9 { display:grid; grid-template-columns: repeat(9, 1fr); gap:6px; }
+  .chip { display:inline-block; background:#fff; border:1px solid #ddd; border-radius:999px; padding:.15rem .5rem; font-size:12px; }
+</style>
+</head>
+<body>
+<div id="error"></div>
+<header class="wrap">
+  <div style="font-weight:700">Alice Shogi — 時空拡張（二盤・<span style="color:#b91c1c">後手AI固定</span>・v2）</div>
+  <div style="display:flex; gap:.5rem; align-items:center">
+    <span id="turnBadge" class="chip">手番：先手（あなた）</span>
+    <label class="chip" style="cursor:pointer">
+      <input id="flip" type="checkbox"> Flip
+    </label>
+    <button id="newBtn" class="btn">New</button>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="boards">
+    <section>
+      <div style="font-weight:600; margin:.25rem 0">A 盤</div>
+      <div id="boardA" class="board"></div>
+    </section>
+    <section>
+      <div style="font-weight:600; margin:.25rem 0">B 盤</div>
+      <div id="boardB" class="board"></div>
+    </section>
+  </div>
+
+  <section style="margin:.75rem 0">
+    <div class="panel">
+      <div style="font-weight:600">履歴</div>
+      <div id="log" style="max-height:170px; overflow:auto">
+        <div style="opacity:.6">No moves yet.</div>
+      </div>
+      <div style="font-size:11px; color:#6b7280; margin-top:.35rem">※ベータ：王手/詰み/持ち駒の打ち/二歩は未実装。AIは簡易評価、昇格は自動、ワープは最優先候補。</div>
+    </div>
+  </section>
+</div>
+
+<!-- Overlays -->
+<div id="warpOverlay" class="overlay" style="display:none">
+  <div class="modal">
+    <div style="font-weight:600; margin-bottom:.4rem">ワープ先を選択（相手盤）</div>
+    <div id="warpGrid" class="grid9"></div>
+    <div style="margin-top:.5rem; text-align:right"><button id="warpCancel" class="chip">キャンセル（自動選択）</button></div>
+  </div>
+</div>
+
+<div id="promoOverlay" class="overlay" style="display:none">
+  <div class="modal">
+    <div style="font-weight:600; margin-bottom:.4rem">昇格しますか？</div>
+    <div style="display:flex; gap:.5rem">
+      <button id="promoYes" class="btn">昇格する</button>
+      <button id="promoNo" class="chip">しない</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/*===== エラーを画面表示 =====*/
+window.addEventListener('error', (e)=>{
+  const box = document.getElementById('error');
+  box.textContent = 'Runtime error: ' + (e.message || e.error);
+  box.style.display = 'block';
+});
+
+/*===== 盤・駒 =====*/
+const S="S", G="G";
+const PROMO_ZONE={S:[0,1,2], G:[6,7,8]};
+const PV={FU:100,KY:300,KE:300,GI:400,KI:500,KA:700,HI:800,OU:10000};
+let NEXT_ID=1;
+function makePiece(t, side, promoted=false){ return { id:NEXT_ID++, t, side, promoted, ghost:0, lastMoved:-1, delayedWarp:null }; }
+const DISP={FU:"歩",KY:"香",KE:"桂",GI:"銀",KI:"金",KA:"角",HI:"飛",OU:"王",TO:"と",NY:"杏",NK:"圭",NG:"全",UM:"馬",RY:"龍"};
+function dispOf(p){ if(!p)return""; if(p.promoted){ if(p.t==="FU")return"と"; if(p.t==="KY")return"杏"; if(p.t==="KE")return"圭"; if(p.t==="GI")return"全"; if(p.t==="KA")return"馬"; if(p.t==="HI")return"龍"; } return DISP[p.t]; }
+const forward = s=>s===S?-1:+1;
+const inB=(r,c)=>r>=0&&r<9&&c>=0&&c<9;
+const otherB=id=>id==="A"?"B":"A";
+const empty9=()=>Array.from({length:9},()=>Array(9).fill(null));
+const cloneBoards=b=>({A:b.A.map(r=>r.slice()), B:b.B.map(r=>r.slice())});
+function initBoards(){
+  const A=empty9(), B=empty9();
+  A[0][0]=makePiece("KY",G);A[0][1]=makePiece("KE",G);A[0][2]=makePiece("GI",G);A[0][3]=makePiece("KI",G);A[0][4]=makePiece("OU",G);A[0][5]=makePiece("KI",G);A[0][6]=makePiece("GI",G);A[0][7]=makePiece("KE",G);A[0][8]=makePiece("KY",G);
+  A[1][1]=makePiece("KA",G);A[1][7]=makePiece("HI",G);
+  for(let c=0;c<9;c++)A[2][c]=makePiece("FU",G);
+  for(let c=0;c<9;c++)A[6][c]=makePiece("FU",S);
+  A[7][1]=makePiece("HI",S);A[7][7]=makePiece("KA",S);
+  A[8][0]=makePiece("KY",S);A[8][1]=makePiece("KE",S);A[8][2]=makePiece("GI",S);A[8][3]=makePiece("KI",S);A[8][4]=makePiece("OU",S);A[8][5]=makePiece("KI",S);A[8][6]=makePiece("GI",S);A[8][7]=makePiece("KE",S);A[8][8]=makePiece("KY",S);
+  return {A,B};
+}
+
+/*===== 同一盤の通常手 =====*/
+function genMovesOne(boards, boardId, r, c){
+  const p=boards[boardId][r][c]; if(!p) return [];
+  const me=p.side, f=forward(me), M=[];
+  const add=(rr,cc)=>{ if(!inB(rr,cc))return false; const t=boards[boardId][rr][cc]; if(t&&t.side===me)return false; M.push({to:{r:rr,c:cc},capture:!!t}); return !t; };
+  const slide=dirs=>{ for(const[dr,dc] of dirs){ let rr=r+dr,cc=c+dc; while(inB(rr,cc)){ const cont=add(rr,cc); if(!cont)break; rr+=dr; cc+=dc; } } };
+  const step=dirs=>dirs.forEach(([dr,dc])=>add(r+dr,c+dc));
+  const goldS=[[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,0]];
+  const goldG=[[1,-1],[1,0],[1,1],[0,-1],[0,1],[-1,0]];
+  const t=p.t, pr=p.promoted;
+
+  if(t==="FU"&&!pr){ add(r+f,c); }
+  else if((t==="FU"||t==="KY"||t==="KE"||t==="GI")&&pr){ step(me===S?goldS:goldG); }
+  else if(t==="KY"){ slide([[f,0]]); }
+  else if(t==="KE"){ add(r+2*f,c-1); add(r+2*f,c+1); }
+  else if(t==="GI"){ step(me===S?[[-1,-1],[-1,0],[-1,1],[1,-1],[1,1]]:[[1,-1],[1,0],[1,1],[-1,-1],[-1,1]]); }
+  else if(t==="KI"){ step(me===S?goldS:goldG); }
+  else if(t==="KA"){ slide([[-1,-1],[-1,1],[1,-1],[1,1]]); if(pr)step([[0,-1],[0,1],[-1,0],[1,0]]); }
+  else if(t==="HI"){ slide([[-1,0],[1,0],[0,-1],[0,1]]); if(pr)step([[-1,-1],[-1,1],[1,-1],[1,1]]); }
+  else if(t==="OU"){ step([[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]]); }
+  return M;
+}
+
+/*===== ワープ仕様 =====*/
+function warpOptionsForPiece(p, baseTo){
+  const me=p.side, f=forward(me);
+  if(p.t==="FU"&&!p.promoted) return {kind:"delay", options:[baseTo]};
+  if(p.t==="KY"&&!p.promoted){ const opts=[]; for(let rr=0; rr<9; rr++) opts.push({r:rr,c:baseTo.c}); return {kind:"choose", options:opts}; }
+  if(p.t==="KE"&&!p.promoted){ const o=[{r:baseTo.r+2*f,c:baseTo.c-1},{r:baseTo.r+2*f,c:baseTo.c+1}].filter(s=>inB(s.r,s.c)); return {kind:"choose", options:o.length?o:[baseTo]}; }
+  if(p.t==="GI"&&!p.promoted) return {kind:"instant", options:[baseTo], ghostTurns:1};
+  if(p.t==="KI") return {kind:"clone_both", options:[baseTo]};
+  if(p.t==="KA"){ const opts=[]; for(const[dr,dc] of [[-1,-1],[-1,1],[1,-1],[1,1]]){ let rr=baseTo.r+dr,cc=baseTo.c+dc; while(inB(rr,cc)){ opts.push({r:rr,c:cc}); rr+=dr; cc+=dc; } } return {kind:"choose", options:opts.length?opts:[baseTo]}; }
+  if(p.t==="HI"){ const opts=[]; for(let rr=0; rr<9; rr++) for(let cc=0; cc<9; cc++) opts.push({r:rr,c:cc}); return {kind:"choose", options:opts}; }
+  if(p.t==="OU") return {kind:"clone_both", options:[baseTo]};
+  return {kind:"instant", options:[baseTo]};
+}
+
+/*===== 状態 =====*/
+let state = {
+  boards: initBoards(),
+  turn: S,
+  selected: null,
+  targets: [],
+  flip: false,
+  history: [],
+  collapse: [{sq:randSquare(), remain:3}],
+  respawns: [],
+  needWarp: null,   // {pieceId, fromBoard, baseTo, options, ghostTurns}
+  promoAsk: null,   // {board, r,c, pieceId}
+  turnNo: 1
+};
+function randSquare(){ return { r:(Math.random()*9|0), c:(Math.random()*9|0) }; }
+
+/*===== DOM =====*/
+const elA = document.getElementById('boardA');
+const elB = document.getElementById('boardB');
+const elLog = document.getElementById('log');
+const turnBadge = document.getElementById('turnBadge');
+document.getElementById('flip').addEventListener('change', (e)=>{ state.flip=e.target.checked; render(); });
+document.getElementById('newBtn').addEventListener('click', ()=>{
+  NEXT_ID=1;
+  state = { boards:initBoards(), turn:S, selected:null, targets:[], flip:state.flip, history:[], collapse:[{sq:randSquare(),remain:3}],
+            respawns:[], needWarp:null, promoAsk:null, turnNo:1 };
+  render();
+});
+
+/*===== 描画 =====*/
+function render(){
+  turnBadge.textContent = '手番：' + (state.turn===S ? '先手（あなた）' : '後手（AI）');
+  drawBoard('A', elA); drawBoard('B', elB);
+  elLog.innerHTML = state.history.length ? '<ol>' + state.history.map(h=>`<li>${escapeHtml(h)}</li>`).join('') + '</ol>' : '<div style="opacity:.6">No moves yet.</div>';
+  document.getElementById('warpOverlay').style.display = state.needWarp ? 'flex' : 'none';
+  document.getElementById('promoOverlay').style.display = state.promoAsk ? 'flex' : 'none';
+  if(state.needWarp) buildWarpGrid();
+}
+function escapeHtml(s){ return s.replace(/[&<>"']/g, ch=>({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[ch])); }
+function drawBoard(id, root){
+  const grid=state.boards[id], flip=state.flip;
+  root.innerHTML='';
+  for(let r=0;r<9;r++){
+    for(let c=0;c<9;c++){
+      const rr=flip?8-r:r, p=grid[rr][c], dark=(rr+c)%2===1;
+      const btn=document.createElement('button'); btn.className='sq '+(dark?'b':'a');
+      const wrap=document.createElement('div'); wrap.className='sqwrap';
+      if(p){ const span=document.createElement('span'); span.textContent=dispOf(p); if(p.side===G) span.style.color='#7f1d1d'; if(p.ghost>0) span.classList.add('ghost'); wrap.appendChild(span); }
+      if(state.selected && state.selected.board===id && state.selected.r===rr && state.selected.c===c){ btn.classList.add('hl'); }
+      const collapsed = state.collapse.some(x=>x.sq.r===rr && x.sq.c===c); if(collapsed) wrap.classList.add('collapsed');
+      btn.onclick=()=>onSquareClick(id, rr, c);
+      btn.appendChild(wrap); root.appendChild(btn);
+    }
+  }
+}
+
+/*===== 入力 =====*/
+function legalMovesOn(boardId,r,c){
+  const p=state.boards[boardId][r][c]; if(!p || p.side!==state.turn) return [];
+  const collapsed = state.collapse.map(x=>x.sq);
+  return genMovesOne(state.boards,boardId,r,c).filter(m=>!collapsed.some(s=>s.r===m.to.r&&s.c===m.to.c));
+}
+function onSquareClick(boardId,r,c){
+  if(state.turn===G) return; // AI手番は操作不可
+  if(state.needWarp||state.promoAsk) return;
+  if(state.selected && state.selected.board===boardId){
+    const found=legalMovesOn(boardId,state.selected.r,state.selected.c).find(m=>m.to.r===r&&m.to.c===c);
+    if(found){ doMoveHuman(boardId,state.selected.r,state.selected.c,found.to); return; }
+  }
+  const p=state.boards[boardId][r][c];
+  state.selected = (p && p.side===state.turn) ? {board:boardId,r,c} : null;
+  render();
+}
+function inPromoZone(side,r){ return PROMO_ZONE[side].includes(r); }
+function doMoveHuman(boardId,r,c,to){
+  const b=cloneBoards(state.boards), p=b[boardId][r][c]; if(!p) return;
+  b[boardId][r][c]=null; b[boardId][to.r][to.c]=p; state.boards=b; state.selected=null;
+  const canProm=(["FU","KY","KE","GI","KA","HI"].includes(p.t) && (inPromoZone(p.side,to.r)||inPromoZone(p.side,r))) && !p.promoted;
+  if(canProm){
+    state.promoAsk={board:boardId,r:to.r,c:to.c,pieceId:p.id}; render();
+    document.getElementById('promoYes').onclick=()=>confirmPromotion(true);
+    document.getElementById('promoNo').onclick =()=>confirmPromotion(false);
+    return;
+  }
+  afterMoveCommon({board:boardId,to}, false, false);
+}
+
+/*===== 昇格・ワープ =====*/
+function confirmPromotion(yes){
+  const ask=state.promoAsk; if(!ask) return;
+  const b=cloneBoards(state.boards); const p=b[ask.board][ask.r][ask.c];
+  if(p && p.id===ask.pieceId && yes){
+    p.promoted=true; const ob=otherB(ask.board); if(!b[ob][ask.r][ask.c]) b[ob][ask.r][ask.c]=makePiece(p.t,p.side,true);
+  }
+  state.boards=b; state.promoAsk=null;
+  afterMoveCommon({board:ask.board,to:{r:ask.r,c:ask.c}}, yes, false);
+}
+function afterMoveCommon(ctx,_autoPromoted,isAI){
+  const {board,to}=ctx, b=state.boards, p=b[board][to.r][to.c], ob=otherB(board), warp=warpOptionsForPiece(p,to);
+  const collapsed = state.collapse.map(x=>x.sq);
+  const valid = warp.options.filter(s=>inB(s.r,s.c)).filter(s=>{ const t=b[ob][s.r][s.c]; return (!t || t.side!==p.side); }).filter(s=>!collapsed.some(x=>x.r===s.r&&x.c===s.c));
+  if(warp.kind==="delay"){ p.delayedWarp={baseTo:to}; endTurn(`${dispOf(p)} ${board} r${to.r+1}c${to.c+1}：遅延ワープ待機`); return; }
+  if(valid.length===0){ alert("ワープ先が塞がれました"); render(); return; }
+  if(warp.kind==="choose"){
+    if(isAI){ applyWarpFinish(p,board,to,ob,valid[0],{ghost:warp.ghostTurns||0,clone:false}); }
+    else {
+      state.needWarp={pieceId:p.id,fromBoard:board,baseTo:to,options:valid,ghostTurns:warp.ghostTurns||0};
+      render(); buildWarpGrid(); return;
+    }
+  } else if(warp.kind==="clone_both"){ applyWarpFinish(p,board,to,ob,valid[0],{ghost:0,clone:true}); }
+  else { applyWarpFinish(p,board,to,ob,valid[0],{ghost:warp.ghostTurns||0,clone:false}); }
+}
+function buildWarpGrid(){
+  const box=document.getElementById('warpGrid'), cancel=document.getElementById('warpCancel'); box.innerHTML='';
+  const opts=state.needWarp.options.slice(); // コピー（先頭が自動選択先）
+  for(let r=0;r<9;r++)for(let c=0;c<9;c++){
+    const b=document.createElement('button'); b.textContent=(r+1)+""+(c+1);
+    const ok=opts.some(s=>s.r===r&&s.c===c); b.disabled=!ok;
+    b.style.padding='.35rem'; b.style.borderRadius='8px'; b.style.border='1px solid #ddd'; b.style.background=ok?'#fff7cc':'#eee';
+    if(ok) b.onclick=()=>{ chooseWarpDest({r,c}); };
+    box.appendChild(b);
+  }
+  // ★ キャンセル＝自動で先頭候補にワープしてターンを進める
+  cancel.onclick=()=>{
+    const first=opts[0]; if(first){ chooseWarpDest(first); }
+    state.needWarp=null; render();
+  };
+}
+function chooseWarpDest(sq){
+  const need=state.needWarp; if(!need) return;
+  const p=state.boards[need.fromBoard][need.baseTo.r][need.baseTo.c];
+  if(!p || p.id!==need.pieceId){ state.needWarp=null; render(); return; }
+  applyWarpFinish(p,need.fromBoard,need.baseTo,otherB(need.fromBoard),sq,{ghost:need.ghostTurns,clone:false});
+  state.needWarp=null; render();
+}
+function applyWarpFinish(p,fromBoard,to,ob,dest,{ghost,clone}){
+  const b=cloneBoards(state.boards), tgt=b[ob][dest.r][dest.c];
+  if(tgt && tgt.ghost>0){ alert("幻影は取れません（1ターン後に可）"); return; }
+  b[fromBoard][to.r][to.c]=null; const placed={...p, ghost:(ghost||0), lastMoved:state.turnNo};
+  b[ob][dest.r][dest.c]=placed; if(clone && !b[fromBoard][to.r][to.c]) b[fromBoard][to.r][to.c]=makePiece(p.t,p.side,p.promoted);
+  state.boards=b; endTurn(`${dispOf(p)} ${fromBoard} r${to.r+1}c${to.c+1} → ワープ ${ob} r${dest.r+1}c${dest.c+1}`);
+}
+
+/*===== ターン処理 =====*/
+function endTurn(note){
+  state.history.push(note); state.selected=null; state.targets=[];
+  state.turn = (state.turn===S)?G:S; state.turnNo += 1;
+  beginTurnMaintenance(state.turn); endTurnMaintenance(state.turn===S?G:S);
+  render();
+  if(state.turn===G && !state.needWarp && !state.promoAsk){ setTimeout(aiStep, 180); }
+}
+function beginTurnMaintenance(sideStarting){
+  const b=cloneBoards(state.boards), collapsed=state.collapse.map(x=>x.sq);
+  for(const id of ["A","B"])for(let r=0;r<9;r++)for(let c=0;c<9;c++){
+    const p=b[id][r][c]; if(!p || p.side!==sideStarting) continue;
+    if(p.delayedWarp){
+      const ob=otherB(id), d=p.delayedWarp.baseTo, blocked=collapsed.some(x=>x.r===d.r&&x.c===d.c);
+      if(!blocked){
+        if(!b[ob][d.r][d.c] || (b[ob][d.r][d.c].side!==p.side && b[ob][d.r][d.c].ghost===0)){
+          b[id][r][c]=null; b[ob][d.r][d.c]=p; p.delayedWarp=null; p.lastMoved=state.turnNo;
+          state.history.push(`⏳歩 自動ワープ: ${id}→${ob} r${d.r+1}c${d.c+1}`);
+        } else { p.delayedWarp=null; }
+      } else { p.delayedWarp=null; }
+    }
+  }
+  state.boards=b;
+}
+function endTurnMaintenance(sideJustMoved){
+  const b=cloneBoards(state.boards), now=state.turnNo; const newResp=[];
+  for(const id of ["A","B"])for(let r=0;r<9;r++)for(let c=0;c<9;c++){
+    const p=b[id][r][c]; if(p && p.ghost>0 && p.side!==sideJustMoved){ p.ghost=Math.max(0,p.ghost-1); }
+  }
+  for(const id of ["A","B"])for(let r=0;r<9;r++)for(let c=0;c<9;c++){
+    const p=b[id][r][c]; if(!p) continue;
+    const idle=(p.lastMoved<0)? now : (now-p.lastMoved);
+    if((p.t==="FU"||p.t==="KE") && idle>=3){
+      b[id][r][c]=null; newResp.push({piece:makePiece(p.t,p.side,p.promoted), board:id, sq:{r,c}, due:now+2});
+      state.history.push(`⏱ ${dispOf(p)} 時間切れ消滅 @ ${id} r${r+1}c${c+1}`);
+    }
+  }
+  const nc=state.collapse.map(x=>({sq:x.sq, remain:x.remain-1})).filter(x=>x.remain>0);
+  const fixed=state.collapse.filter(x=>x.remain-1<=0);
+  for(let i=0;i<fixed.length;i++){
+    const nsq=randSquare(); nc.push({sq:nsq, remain:3});
+    for(const id of ["A","B"]){
+      const p=b[id][nsq.r][nsq.c];
+      if(p){ b[id][nsq.r][nsq.c]=null; newResp.push({piece:makePiece(p.t,p.side,p.promoted), board:id, sq:{r:nsq.r,c:nsq.c}, due:now+2});
+        state.history.push(`⬛ 崩壊で落下: ${dispOf(p)} @ ${id} r${nsq.r+1}c${nsq.c+1}`);
+      }
+    }
+  }
+  const fut=[];
+  for(const item of state.respawns.concat(newResp)){
+    if(item.due<=now){
+      const blocked = nc.some(x=>x.sq.r===item.sq.r&&x.sq.c===item.sq.c) || b[item.board][item.sq.r][item.sq.c];
+      if(!blocked){ b[item.board][item.sq.r][item.sq.c]=item.piece; state.history.push(`✳ 復活: ${dispOf(item.piece)} @ ${item.board} r${item.sq.r+1}c${item.sq.c+1}`); }
+      else fut.push({...item, due:now+1});
+    } else fut.push(item);
+  }
+  state.boards=b; state.collapse=nc; state.respawns=fut;
+}
+
+/*===== 後手AI（固定） =====*/
+function aiStep(){
+  if(state.turn!==G || state.needWarp || state.promoAsk) return;
+  const cand=[];
+  for(const id of ["A","B"])for(let r=0;r<9;r++)for(let c=0;c<9;c++){
+    const p=state.boards[id][r][c]; if(!p || p.side!==G) continue;
+    const ms=genMovesOne(state.boards,id,r,c);
+    for(const m of ms){
+      if(state.collapse.some(x=>x.sq.r===m.to.r&&x.sq.c===m.to.c)) continue;
+      const canProm=(["FU","KY","KE","GI","KA","HI"].includes(p.t) && (PROMO_ZONE[p.side].includes(m.to.r)||PROMO_ZONE[p.side].includes(r))) && !p.promoted;
+      cand.push({id,r,c,to:m.to,promote:canProm});
+    }
+  }
+  if(cand.length===0){ state.history.push("(AI) 指し手なし"); render(); return; }
+  const score=m=>{ const b=state.boards, p=b[m.id][m.r][m.c], tgt=b[m.id][m.to.r][m.to.c]; let s=(tgt?PV[tgt.t]:0)+(p.side===G?(m.to.r-m.r):0); if(m.promote)s+=80; return s; };
+  let best=-1e18, pick=cand[0]; for(const m of cand){ const sc=score(m); if(sc>best){best=sc; pick=m;} }
+  const b=cloneBoards(state.boards), p=b[pick.id][pick.r][pick.c];
+  b[pick.id][pick.r][pick.c]=null; b[pick.id][pick.to.r][pick.to.c]=p; if(pick.promote){ p.promoted=true; const ob=otherB(pick.id); if(!b[ob][pick.to.r][pick.to.c]) b[ob][pick.to.r][pick.to.c]=makePiece(p.t,p.side,true); }
+  state.boards=b;
+  const warp=warpOptionsForPiece(p,pick.to), ob=otherB(pick.id);
+  const valid=warp.options.filter(s=>inB(s.r,s.c)).filter(s=>{const t=b[ob][s.r][s.c]; return(!t||t.side!==p.side);}).filter(s=>!state.collapse.some(x=>x.sq.r===s.r&&x.sq.c===s.c));
+  if(warp.kind==="delay"){ p.delayedWarp={baseTo:pick.to}; endTurn(`(AI) ${dispOf(p)} ${pick.id} r${pick.to.r+1}c${pick.to.c+1}：遅延ワープ待機`); return; }
+  if(!valid.length){ endTurn(`(AI) ワープ不成立`); return; }
+  const dest=valid[0]; const bb=cloneBoards(state.boards), tgt=bb[ob][dest.r][dest.c];
+  if(!(tgt && tgt.ghost>0)){
+    bb[pick.id][pick.to.r][pick.to.c]=null; const placed={...p, ghost:(warp.ghostTurns||0), lastMoved:state.turnNo}; bb[ob][dest.r][dest.c]=placed;
+    if(warp.kind==="clone_both" && !bb[pick.id][pick.to.r][pick.to.c]) bb[pick.id][pick.to.r][pick.to.c]=makePiece(p.t,p.side,p.promoted);
+    state.boards=bb; endTurn(`(AI) ${dispOf(p)} ${pick.id} r${pick.to.r+1}c${pick.to.c+1} → ワープ ${ob} r${dest.r+1}c${dest.c+1}`);
+  } else { endTurn(`(AI) 幻影に阻まれた`); }
+}
+
+/*===== AIウォッチドッグ：1秒に1回チェック =====*/
+setInterval(()=>{
+  if(state.turn===G && !state.needWarp && !state.promoAsk){
+    aiStep();
+  }
+}, 1000);
+
+/*===== ヘルパー =====*/
+function escapeHtml(s){ return s.replace(/[&<>"']/g, ch=>({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[ch])); }
+
+/*===== ユーティリティ =====*/
+function randSquare(){ return { r:(Math.random()*9|0), c:(Math.random()*9|0) }; }
+
+/*===== 初期描画 =====*/
+render();
+</script>
+</body>
+</html>
